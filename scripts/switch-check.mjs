@@ -328,6 +328,29 @@ test("a viewer that reopens behind a stuck request waits for it only once", asyn
   assert.deepEqual(v.got("A").map((event) => event.text), ["one", "two"]);
 });
 
+test("a release stuck behind a request longer than the wait goes out before the new press", async () => {
+  const v = await viewer();
+  await v.show("A");
+  await v.key("keydown", "KeyA");
+  v.slow.input = 10_000;
+  await v.type("stuck");
+  await v.show("B");
+  v.slow.input = 0;
+  await v.show("A");
+  await v.key("keydown", "KeyA");
+  await v.settle(5300);
+  const keys = () => v.got("A").filter((event) => event.type === "key").map((event) => event.down);
+  assert.deepEqual(keys(), [true, false, true]);
+  // The stuck request lands later; the old release must not follow it and end the new press.
+  await v.settle(5000);
+  assert.deepEqual(keys(), [true, false, true]);
+  assert.deepEqual(v.got("A").filter((event) => event.type === "text").map((event) => event.text), ["stuck"]);
+  await v.key("keyup", "KeyA");
+  await v.settle(50);
+  assert.deepEqual(keys(), [true, false, true, false]);
+  assert.deepEqual(v.got("B"), []);
+});
+
 // These already worked and must keep working.
 test("a held mouse button is released on the host that got it", async () => {
   const v = await viewer();
