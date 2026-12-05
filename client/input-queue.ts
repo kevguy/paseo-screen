@@ -10,11 +10,18 @@ export interface InputTarget {
 
 /** How long a reopened viewer waits for the last releases of the closed one before it takes them over. */
 const DRAIN_LIMIT_MS = 5000;
+/** Events for one request, with the display they were meant for. */
+type Batch = { display: number | undefined; events: ScreenInputEvent[] };
+/** Takes a release that belongs to another viewer of the same host. */
+type Adopt = (event: ScreenInputEvent, display: number | undefined) => void;
 /** A closed queue that still has a request in flight or releases to send. */
 interface Draining {
   done: Promise<void>;
-  /** Gives up the releases it has not sent yet, with the display they were meant for, so the reopened viewer sends them first. */
-  handOff(): { display: number | undefined; events: ScreenInputEvent[] };
+  /**
+   * Gives up the releases it has not sent yet, so the reopened viewer sends them first, and from then on passes it any
+   * release the closed viewer still sends. Nothing more goes out from the closed queue.
+   */
+  handOff(adopt: Adopt): Batch[];
 }
 /** Closed queues still draining, by host. */
 const draining = new Map<string, Draining>();
@@ -43,6 +50,10 @@ export function createInputQueue(hostId: string) {
   const held = new Set<string>();
   /** Once closed: held presses whose release is not queued yet. */
   let owed = new Set<string>();
+  /** Releases taken over from a closed viewer of this host, sent before this queue's own input. */
+  let foreign: Batch[] = [];
+  /** Set once a reopened viewer has taken this closed queue over: where its later releases go. */
+  let adopter: Adopt | null = null;
 
   /** True for the one release a closed queue still owes the host for a press it was sent. */
   const takeOwed = (event: ScreenInputEvent) => {
@@ -59,15 +70,17 @@ export function createInputQueue(hostId: string) {
       clearTimeout(timer);
       // Stuck behind a slow request: its unsent releases go out first on this queue, so none can land
       // after a new press. Only the request already in flight can still arrive late.
-      if (!drained) {
-        // Sent as they would have been: the host moves the pointer before a button release, so they keep their own display.
-        const handed = previous.handOff();
-        if (handed.events.length > 0 && target) await target.call({ display: handed.display, events: handed.events }).catch(() => undefined);
-      }
+      if (!drained) foreign.unshift(...previous.handOff(adopt));
       // Done, or taken over: either way nothing waits for it again.
       if (draining.get(hostId) === previous) draining.delete(hostId);
     }
-    while (target && queue.length > 0) {
+    while (target && (foreign.length > 0 || queue.length > 0)) {
+      // Taken-over releases keep their own display: the host moves the pointer before a button release.
+      const taken = foreign.shift();
+      if (taken) {
+        await target.call(taken).catch(() => undefined);
+        continue;
+      }
       // The RPC accepts at most 200 events per call. A batch also ends after a text event, so each
       // text chunk gets its own request and timeout (a Linux host may type it slowly).
       const firstText = queue.findIndex((event) => event.type === "text");
@@ -92,8 +105,17 @@ export function createInputQueue(hostId: string) {
     }
   }
 
+  /** A release from a closed viewer of this host. Dropped if this viewer has pressed that key or button since: it now releases it. */
+  function adopt(event: ScreenInputEvent, display: number | undefined): void {
+    if (adopter) return adopter(event, display);
+    const key = holdKey(event);
+    if (key && held.has(key)) return;
+    foreign.push({ display, events: [event] });
+    flush();
+  }
+
   function flush(): void {
-    if (sending || queue.length === 0) return;
+    if (sending || (queue.length === 0 && foreign.length === 0)) return;
     const current = run().finally(() => {
       sending = null;
       if (draining.get(hostId)?.done === current) draining.delete(hostId);
@@ -107,10 +129,12 @@ export function createInputQueue(hostId: string) {
   function drainer(done: Promise<void>): Draining {
     return {
       done,
-      handOff() {
-        const events = queue;
+      handOff(next) {
+        adopter = next;
+        const batches = queue.length > 0 ? [...foreign, { display: target?.display, events: queue }] : foreign;
+        foreign = [];
         queue = [];
-        return { display: target?.display, events };
+        return batches;
       },
     };
   }
@@ -123,6 +147,7 @@ export function createInputQueue(hostId: string) {
       const last = queue[queue.length - 1];
       if (closed) {
         if (!takeOwed(event)) return;
+        if (adopter) return adopter(event, target?.display);
         queue.push(event);
       } else if (event.type === "move" && last?.type === "move") {
         queue[queue.length - 1] = event;
@@ -136,6 +161,7 @@ export function createInputQueue(hostId: string) {
     },
     open(): void {
       closed = false;
+      adopter = null;
     },
     close(): void {
       if (closed) return;

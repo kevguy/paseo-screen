@@ -47,3 +47,77 @@ test("releases taken over from a stuck viewer keep the display they were pressed
   await sleep(20);
   assert.equal(calls.length, 4);
 });
+
+/** Two viewers of host A: the first stuck behind a slow request and closed, the second opened after it. */
+function stuckThenReopened() {
+  const calls = [];
+  let stuck;
+  const target = (display, slow) => ({
+    display,
+    call: async (request) => {
+      calls.push({ display: request.display, events: request.events.map((event) => `${event.type}${event.keyCode ?? ""}${event.down === undefined ? "" : event.down ? "+" : "-"}`) });
+      if (slow) await new Promise((resolve) => (stuck = resolve));
+      return {};
+    },
+    onError() {},
+    onPointerDisplay() {},
+  });
+  const first = createInputQueue("A");
+  const second = createInputQueue("A");
+  return { calls, first, second, target, release: () => stuck() };
+}
+
+test("a release the closed viewer sends after the take-over goes out through the reopened one", async () => {
+  const { calls, first, second, target, release } = stuckThenReopened();
+  first.update(target(2, false));
+  first.send({ type: "key", keyCode: 7, down: true });
+  await sleep(10);
+  first.update(target(2, true));
+  first.send({ type: "text", text: "stuck" });
+  await sleep(10);
+  first.close();
+  second.update(target(1, false));
+  second.send({ type: "key", keyCode: 9, down: true });
+  await sleep(5300);
+  // The closed viewer lets go of its key only now.
+  first.send({ type: "key", keyCode: 7, down: false });
+  await sleep(20);
+  // Sent now by the reopened viewer, with the closed viewer's display, not after the stuck request.
+  const expected = [
+    { display: 2, events: ["key7+"] },
+    { display: 2, events: ["text"] },
+    { display: 1, events: ["key9+"] },
+    { display: 2, events: ["key7-"] },
+  ];
+  assert.deepEqual(calls, expected);
+  release();
+  await sleep(20);
+  assert.deepEqual(calls, expected);
+});
+
+test("a late release from the closed viewer is dropped once the reopened one has pressed that key itself", async () => {
+  const { calls, first, second, target, release } = stuckThenReopened();
+  first.update(target(2, false));
+  first.send({ type: "key", keyCode: 7, down: true });
+  await sleep(10);
+  first.update(target(2, true));
+  first.send({ type: "text", text: "stuck" });
+  await sleep(10);
+  first.close();
+  second.update(target(1, false));
+  second.send({ type: "key", keyCode: 7, down: true });
+  await sleep(5300);
+  first.send({ type: "key", keyCode: 7, down: false });
+  await sleep(20);
+  release();
+  await sleep(20);
+  assert.deepEqual(calls, [
+    { display: 2, events: ["key7+"] },
+    { display: 2, events: ["text"] },
+    { display: 1, events: ["key7+"] },
+  ]);
+  // The reopened viewer releases the key itself.
+  second.send({ type: "key", keyCode: 7, down: false });
+  await sleep(20);
+  assert.deepEqual(calls.at(-1), { display: 1, events: ["key7-"] });
+});
