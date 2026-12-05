@@ -48,6 +48,8 @@ export function createInputQueue(hostId: string) {
   let closed = false;
   /** Presses sent to the host whose release has not been sent. */
   const held = new Set<string>();
+  /** Every key or button this viewer has sent a press for, released or not. */
+  const pressed = new Set<string>();
   /** Once closed: held presses whose release is not queued yet. */
   let owed = new Set<string>();
   /** Releases taken over from a closed viewer of this host, sent before this queue's own input. */
@@ -78,7 +80,10 @@ export function createInputQueue(hostId: string) {
       // Taken-over releases keep their own display: the host moves the pointer before a button release.
       const taken = foreign.shift();
       if (taken) {
-        await target.call(taken).catch(() => undefined);
+        const current = target;
+        await current.call(taken).catch((error) => {
+          if (!closed) current.onError(error instanceof Error ? error.message : String(error));
+        });
         continue;
       }
       // The RPC accepts at most 200 events per call. A batch also ends after a text event, so each
@@ -87,6 +92,7 @@ export function createInputQueue(hostId: string) {
       const events = queue.splice(0, firstText >= 0 ? Math.min(firstText + 1, 200) : 200);
       for (const event of events) {
         const key = holdKey(event);
+        if (key && isPress(event)) pressed.add(key);
         if (key) isPress(event) ? held.add(key) : held.delete(key);
       }
       const { call, display } = target;
@@ -105,11 +111,14 @@ export function createInputQueue(hostId: string) {
     }
   }
 
-  /** A release from a closed viewer of this host. Dropped if this viewer has pressed that key or button since: it now releases it. */
+  /**
+   * A release from a closed viewer of this host. Dropped once this viewer has pressed that key or button itself, held or
+   * already released: the host's state for it is now this viewer's, and a late button release would also move the pointer back.
+   */
   function adopt(event: ScreenInputEvent, display: number | undefined): void {
     if (adopter) return adopter(event, display);
     const key = holdKey(event);
-    if (key && held.has(key)) return;
+    if (key && pressed.has(key)) return;
     foreign.push({ display, events: [event] });
     flush();
   }
