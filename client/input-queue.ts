@@ -8,10 +8,16 @@ export interface InputTarget {
   onPointerDisplay(display: number): void;
 }
 
-/** How long a reopened viewer waits for the last releases of the closed one before it sends anyway. */
+/** How long a reopened viewer waits for the last releases of the closed one before it takes them over. */
 const DRAIN_LIMIT_MS = 5000;
-/** Closed queues that still have a request in flight or releases to send, by host. */
-const draining = new Map<string, Promise<void>>();
+/** A closed queue that still has a request in flight or releases to send. */
+interface Draining {
+  done: Promise<void>;
+  /** Gives up the releases it has not sent yet, so the reopened viewer sends them before its own input. */
+  handOff(): ScreenInputEvent[];
+}
+/** Closed queues still draining, by host. */
+const draining = new Map<string, Draining>();
 
 /** The button or key an event presses or releases; null for everything else, such as a whole tap or click. */
 function holdKey(event: ScreenInputEvent): string | null {
@@ -49,9 +55,12 @@ export function createInputQueue(hostId: string) {
     const previous = draining.get(hostId);
     if (previous) {
       let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([previous, new Promise<void>((resolve) => (timer = setTimeout(resolve, DRAIN_LIMIT_MS)))]);
+      const drained = await Promise.race([previous.done.then(() => true), new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), DRAIN_LIMIT_MS)))]);
       clearTimeout(timer);
-      // Done, or stuck: either way nothing waits for it again.
+      // Stuck behind a slow request: its unsent releases go out first on this queue, so none can land
+      // after a new press. Only the request already in flight can still arrive late.
+      if (!drained) queue.unshift(...previous.handOff());
+      // Done, or taken over: either way nothing waits for it again.
       if (draining.get(hostId) === previous) draining.delete(hostId);
     }
     while (target && queue.length > 0) {
@@ -83,11 +92,23 @@ export function createInputQueue(hostId: string) {
     if (sending || queue.length === 0) return;
     const current = run().finally(() => {
       sending = null;
-      if (draining.get(hostId) === current) draining.delete(hostId);
+      if (draining.get(hostId)?.done === current) draining.delete(hostId);
       flush();
     });
     sending = current;
-    if (closed) draining.set(hostId, current);
+    if (closed) draining.set(hostId, drainer(current));
+  }
+
+  /** This closed queue as the reopened viewer sees it while it drains. */
+  function drainer(done: Promise<void>): Draining {
+    return {
+      done,
+      handOff() {
+        const rest = queue;
+        queue = [];
+        return rest;
+      },
+    };
   }
 
   return {
@@ -117,7 +138,7 @@ export function createInputQueue(hostId: string) {
       closed = true;
       owed = new Set(held);
       queue = queue.filter(takeOwed);
-      if (sending) draining.set(hostId, sending);
+      if (sending) draining.set(hostId, drainer(sending));
     },
   };
 }
