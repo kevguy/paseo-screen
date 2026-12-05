@@ -33,6 +33,12 @@ function holdKey(event: ScreenInputEvent): string | null {
   return null;
 }
 const isPress = (event: ScreenInputEvent) => event.type === "down" || (event.type === "key" && event.down === true);
+/** The button or key an event presses, held or as a whole click or tap; null for releases and everything else. */
+function pressKey(event: ScreenInputEvent): string | null {
+  if (event.type === "click") return `button:${event.button}`;
+  if (event.type === "key" && event.down === undefined) return `key:${event.keyCode ?? event.char}`;
+  return isPress(event) ? holdKey(event) : null;
+}
 
 /**
  * Queues one viewer's input for one host and sends it in order, one request at a time.
@@ -91,8 +97,9 @@ export function createInputQueue(hostId: string) {
       const firstText = queue.findIndex((event) => event.type === "text");
       const events = queue.splice(0, firstText >= 0 ? Math.min(firstText + 1, 200) : 200);
       for (const event of events) {
+        const used = pressKey(event);
+        if (used) pressed.add(used);
         const key = holdKey(event);
-        if (key && isPress(event)) pressed.add(key);
         if (key) isPress(event) ? held.add(key) : held.delete(key);
       }
       const { call, display } = target;
@@ -112,8 +119,8 @@ export function createInputQueue(hostId: string) {
   }
 
   /**
-   * A release from a closed viewer of this host. Dropped once this viewer has pressed that key or button itself, held or
-   * already released: the host's state for it is now this viewer's, and a late button release would also move the pointer back.
+   * A release from a closed viewer of this host. Dropped once this viewer has pressed that key or button itself: held, released,
+   * clicked or tapped: the host's state for it is now this viewer's, and a late button release would also move the pointer back.
    */
   function adopt(event: ScreenInputEvent, display: number | undefined): void {
     if (adopter) return adopter(event, display);
