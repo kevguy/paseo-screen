@@ -13,8 +13,8 @@ const DRAIN_LIMIT_MS = 5000;
 /** A closed queue that still has a request in flight or releases to send. */
 interface Draining {
   done: Promise<void>;
-  /** Gives up the releases it has not sent yet, so the reopened viewer sends them before its own input. */
-  handOff(): ScreenInputEvent[];
+  /** Gives up the releases it has not sent yet, with the display they were meant for, so the reopened viewer sends them first. */
+  handOff(): { display: number | undefined; events: ScreenInputEvent[] };
 }
 /** Closed queues still draining, by host. */
 const draining = new Map<string, Draining>();
@@ -59,7 +59,11 @@ export function createInputQueue(hostId: string) {
       clearTimeout(timer);
       // Stuck behind a slow request: its unsent releases go out first on this queue, so none can land
       // after a new press. Only the request already in flight can still arrive late.
-      if (!drained) queue.unshift(...previous.handOff());
+      if (!drained) {
+        // Sent as they would have been: the host moves the pointer before a button release, so they keep their own display.
+        const handed = previous.handOff();
+        if (handed.events.length > 0 && target) await target.call({ display: handed.display, events: handed.events }).catch(() => undefined);
+      }
       // Done, or taken over: either way nothing waits for it again.
       if (draining.get(hostId) === previous) draining.delete(hostId);
     }
@@ -104,9 +108,9 @@ export function createInputQueue(hostId: string) {
     return {
       done,
       handOff() {
-        const rest = queue;
+        const events = queue;
         queue = [];
-        return rest;
+        return { display: target?.display, events };
       },
     };
   }
